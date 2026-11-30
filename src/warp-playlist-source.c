@@ -522,6 +522,7 @@ struct warp_playlist_source {
 
 	bool auto_advance;
 	bool loop_playlist;
+	bool replay_current;
 	bool shuffle;
 	bool hw_decode;
 	/* sound played at another speed keeps its pitch */
@@ -2708,6 +2709,7 @@ static void warp_playlist_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_bool(settings, "auto_advance", true);
 	obs_data_set_default_bool(settings, "loop_playlist", false);
+	obs_data_set_default_bool(settings, "replay_current", false);
 	obs_data_set_default_bool(settings, "shuffle", false);
 	obs_data_set_default_string(settings, "transition", WARP_PL_DEFAULT_TRANSITION);
 	obs_data_set_default_int(settings, "transition_duration", WARP_PL_DEFAULT_TRANSITION_MS);
@@ -2792,6 +2794,14 @@ static bool warp_pl_back_transition_changed(obs_properties_t *props, obs_propert
  * configured in, and says as much in the heading of the first: with a
  * transition of its own for going back, the transition the playlist has always
  * had is the one it goes forward with. */
+static bool warp_pl_auto_advance_changed(obs_properties_t *props, obs_property_t *prop, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(prop);
+	obs_property_set_visible(obs_properties_get(props, "replay_current"),
+				 !obs_data_get_bool(settings, "auto_advance"));
+	return true;
+}
+
 static bool warp_pl_separate_back_changed(obs_properties_t *props, obs_property_t *prop, obs_data_t *settings)
 {
 	bool separate = obs_data_get_bool(settings, "separate_back_transition");
@@ -3011,6 +3021,10 @@ static obs_properties_t *warp_playlist_getproperties(void *data)
 
 	prop = obs_properties_add_bool(props, "auto_advance", obs_module_text("Warp.Playlist.AutoAdvance"));
 	obs_property_set_long_description(prop, obs_module_text("Warp.Playlist.AutoAdvance.Desc"));
+	obs_property_set_modified_callback(prop, warp_pl_auto_advance_changed);
+
+	prop = obs_properties_add_bool(props, "replay_current", obs_module_text("Warp.Playlist.ReplayCurrent"));
+	obs_property_set_long_description(prop, obs_module_text("Warp.Playlist.ReplayCurrent.Desc"));
 
 	obs_properties_add_bool(props, "loop_playlist", obs_module_text("Warp.Playlist.Loop"));
 
@@ -3298,6 +3312,7 @@ static void warp_playlist_update(void *data, obs_data_t *settings)
 	s->shuffle = shuffle;
 	s->auto_advance = obs_data_get_bool(settings, "auto_advance");
 	s->loop_playlist = obs_data_get_bool(settings, "loop_playlist");
+	s->replay_current = obs_data_get_bool(settings, "replay_current");
 	s->separate_back_transition = separate_back;
 	s->restart_on_activate = obs_data_get_bool(settings, "restart_on_activate");
 	s->clear_on_media_end = obs_data_get_bool(settings, "clear_on_media_end");
@@ -4443,7 +4458,11 @@ static void warp_playlist_tick(void *data, float seconds)
 		s->cur_age += seconds;
 
 		if (!s->auto_advance) {
-			if (item_done)
+			/* only a file that played out is replayed: one that failed
+			 * would otherwise be retried every tick */
+			if (item_done && s->replay_current && item_state == OBS_MEDIA_STATE_ENDED)
+				warp_pl_restart_current(s);
+			else if (item_done)
 				warp_pl_end(s);
 		} else {
 			int64_t remaining = item_done ? 0 : warp_pl_remaining_ms(s);
