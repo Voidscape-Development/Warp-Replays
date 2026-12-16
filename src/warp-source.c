@@ -1005,6 +1005,18 @@ static bool warp_source_pause_hotkey(void *data, obs_hotkey_pair_id id, obs_hotk
 	return true;
 }
 
+/* one key for both: pauses what is playing, plays what is not */
+static void warp_source_toggle_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+
+	struct warp_source *s = data;
+
+	if (pressed && obs_source_showing(s->source))
+		obs_source_media_play_pause(s->source, get_state(s) == OBS_MEDIA_STATE_PLAYING);
+}
+
 static void warp_source_stop_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	UNUSED_PARAMETER(id);
@@ -1455,6 +1467,9 @@ static void *warp_source_create(obs_data_t *settings, obs_source_t *source)
 							       obs_module_text("Warp.Hotkey.Play"), "WarpMedia.Pause",
 							       obs_module_text("Warp.Hotkey.Pause"),
 							       warp_source_play_hotkey, warp_source_pause_hotkey, s, s);
+
+	obs_hotkey_register_source(source, "WarpMedia.PlayPause", obs_module_text("Warp.Hotkey.PlayPause"),
+				   warp_source_toggle_hotkey, s);
 
 	s->stop_hotkey = obs_hotkey_register_source(source, "WarpMedia.Stop", obs_module_text("Warp.Hotkey.Stop"),
 						    warp_source_stop_hotkey, s);
