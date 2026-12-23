@@ -12,6 +12,7 @@ A media source based on OBS Studio's built-in Media Source, with the same proper
   * Speed Up (+10%) / Slow Down (-10%) / Reset Speed (100%) hotkeys
   * Preset speed hotkeys: 25%, 50%, 125%, 150%, 200%
   * The Speed property in the source settings also applies live
+  * *Smooth slow motion* in the source settings (off by default) mixes each pair of frames into the pictures that fall between them below 100%, so a 60 FPS file at 50% glides rather than showing every frame twice. Fast movement picks up a faint double image; pausing and frame stepping still show the file's own frames
 * **Frame stepping** hotkeys: step 1, 5, 10, or 20 frames forward or backward. Stepping while the video is playing pauses it first; stepping is frame-accurate, including backward steps.
 * **Play / Pause** toggle hotkey: one key that pauses while playing and plays while paused, alongside the separate Play and Pause hotkeys.
 * **Clips of a file**: a clip loaded into the source can be played from an in point to an out point, or as the last so many seconds of its file. The cut is frame-accurate and nothing is written to disk — the source plays that stretch of the file as if it were the whole of it, and the media controls show the clip's own position and length. This is how an [instant replay flow](#instant-replays) keeps the last few seconds of a save, and it is open to scripts and obs-websocket through `LoadClip`.

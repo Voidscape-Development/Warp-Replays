@@ -63,6 +63,7 @@ enum mp_cmd_type {
 	MP_CMD_SPEED,
 	MP_CMD_LOOPING,
 	MP_CMD_PITCH,
+	MP_CMD_BLEND,
 	MP_CMD_KILL,
 };
 
@@ -81,6 +82,7 @@ struct mp_load {
 	enum video_range_type force_range;
 	bool is_linear_alpha;
 	bool preserve_pitch;
+	bool blend;
 	int64_t in_ms;
 	int64_t out_ms;
 	int64_t tail_ms;
@@ -129,6 +131,17 @@ struct media_playback {
 	/* sound at another speed keeps its pitch, through 'stretch' */
 	bool preserve_pitch;
 	struct mp_stretch stretch;
+
+	/* Slow motion is handed out on the output's frame grid, each picture a
+	 * mix of the two frames either side of it, rather than every frame
+	 * being held for several. blend_next is when the next picture is due,
+	 * blend_sent the frame last handed out unmixed, and blend_mixed whether
+	 * the picture on screen is a mix. */
+	bool blend;
+	AVFrame *blend_frame;
+	uint64_t blend_next;
+	int64_t blend_sent;
+	bool blend_mixed;
 
 	AVBufferRef *hw_device;
 	enum AVHWDeviceType hw_type;
