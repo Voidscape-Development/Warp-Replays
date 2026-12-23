@@ -527,6 +527,7 @@ struct warp_playlist_source {
 	bool hw_decode;
 	/* sound played at another speed keeps its pitch */
 	bool preserve_pitch;
+	bool smooth_slowmo;
 	bool restart_on_activate;
 	bool clear_on_media_end;
 
@@ -1537,6 +1538,7 @@ struct warp_pl_item_config {
 	int speed;
 	bool hw_decode;
 	bool preserve_pitch;
+	bool smooth_slowmo;
 	int64_t in_ms;
 	int64_t out_ms;
 	int64_t tail_ms;
@@ -1570,6 +1572,7 @@ static void warp_pl_read_item_config(struct warp_playlist_source *s, const char 
 	cfg->speed = warp_pl_start_speed(s, path);
 	cfg->hw_decode = s->hw_decode;
 	cfg->preserve_pitch = s->preserve_pitch;
+	cfg->smooth_slowmo = s->smooth_slowmo;
 	cfg->in_ms = clip ? clip->in_ms : 0;
 	cfg->out_ms = clip ? clip->out_ms : 0;
 	cfg->tail_ms = clip ? clip->tail_ms : 0;
@@ -1591,6 +1594,7 @@ static obs_source_t *warp_pl_create_item(struct warp_playlist_source *s, const s
 	obs_data_set_bool(settings, "close_when_inactive", false);
 	obs_data_set_bool(settings, "hw_decode", cfg->hw_decode);
 	obs_data_set_bool(settings, "preserve_pitch", cfg->preserve_pitch);
+	obs_data_set_bool(settings, "smooth_slowmo", cfg->smooth_slowmo);
 	obs_data_set_int(settings, "speed_percent", cfg->speed);
 	/* one settings dump per playlist item would drown the log */
 	obs_data_set_bool(settings, "log_changes", false);
@@ -3012,6 +3016,10 @@ static obs_properties_t *warp_playlist_getproperties(void *data)
 		obs_properties_add_bool(props, "preserve_pitch", obs_module_text("Warp.Media.PreservePitch"));
 	obs_property_set_long_description(pitch, obs_module_text("Warp.Media.PreservePitch.Desc"));
 
+	obs_property_t *smooth =
+		obs_properties_add_bool(props, "smooth_slowmo", obs_module_text("Warp.Media.SmoothSlowMo"));
+	obs_property_set_long_description(smooth, obs_module_text("Warp.Media.SmoothSlowMo.Desc"));
+
 	obs_properties_add_editable_list(props, "playlist", obs_module_text("Warp.Playlist.Files"),
 					 OBS_EDITABLE_LIST_TYPE_FILES, filter.array, path.array);
 	dstr_free(&filter);
@@ -3328,16 +3336,22 @@ static void warp_playlist_update(void *data, obs_data_t *settings)
 	/* every item the playlist is holding plays at the new setting, the
 	 * one on screen included */
 	bool preserve_pitch = obs_data_get_bool(settings, "preserve_pitch");
+	bool smooth_slowmo = obs_data_get_bool(settings, "smooth_slowmo");
 
-	if (preserve_pitch != s->preserve_pitch) {
+	if (preserve_pitch != s->preserve_pitch || smooth_slowmo != s->smooth_slowmo) {
 		obs_source_t *items[] = {s->current, s->prev, s->pending, s->preloaded, s->back};
 
 		s->preserve_pitch = preserve_pitch;
+		s->smooth_slowmo = smooth_slowmo;
 
-		for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++)
+		for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
 			warp_pl_call_item_bool(items[i], "warp_set_preserve_pitch", "preserve", preserve_pitch);
-		for (size_t i = 0; i < s->idle.num; i++)
+			warp_pl_call_item_bool(items[i], "warp_set_smooth_slowmo", "smooth", smooth_slowmo);
+		}
+		for (size_t i = 0; i < s->idle.num; i++) {
 			warp_pl_call_item_bool(s->idle.array[i], "warp_set_preserve_pitch", "preserve", preserve_pitch);
+			warp_pl_call_item_bool(s->idle.array[i], "warp_set_smooth_slowmo", "smooth", smooth_slowmo);
+		}
 	}
 
 	size_t prev_count = s->paths.num;

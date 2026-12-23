@@ -134,6 +134,9 @@ struct mp_load_info {
 	/* Keep the sound at its own pitch when playing at another speed,
 	 * rather than letting it go up and down with the speed. */
 	bool preserve_pitch;
+	/* Below 100%, mix each pair of frames into the pictures that fall
+	 * between them rather than holding every frame for several. */
+	bool blend;
 
 	/* Where the clip starts and ends, in milliseconds from the start of the
 	 * file; out_ms 0 is the end of the file. tail_ms, when it is not 0, makes
@@ -199,6 +202,7 @@ extern void media_playback_set_speed(media_playback_t *mp, int speed);
 extern void media_playback_set_looping(media_playback_t *mp, bool looping);
 extern void media_playback_set_is_linear_alpha(media_playback_t *mp, bool is_linear_alpha);
 extern void media_playback_set_preserve_pitch(media_playback_t *mp, bool preserve_pitch);
+extern void media_playback_set_blend(media_playback_t *mp, bool blend);
 
 extern void media_playback_get_status(media_playback_t *mp, struct mp_status *status);
 

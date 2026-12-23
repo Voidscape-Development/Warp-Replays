@@ -38,6 +38,7 @@
 
 #include <libavdevice/avdevice.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 
 #define NS_PER_MS 1000000LL
 #define NS_PER_SEC 1000000000LL
@@ -760,6 +761,16 @@ static void cue_first_frame(mp_media_t *m)
 	m->v_preload_cb(m->opaque, frame);
 }
 
+/* Whether slow motion is being smoothed: the video is handed out by
+ * emit_blend, on the output's frame grid, instead of frame by frame. Only
+ * while the frames come slower than the output shows them - a file with
+ * frames to spare is better off having them picked from. */
+static inline bool blending(mp_media_t *m)
+{
+	return m->blend && m->speed < 100 && m->is_local_file && m->has_video && m->v_cb &&
+	       frame_interval(m) * 100 / m->speed > (int64_t)obs_get_frame_interval_ns();
+}
+
 static void emit_video(mp_media_t *m, uint64_t due, uint64_t now)
 {
 	struct mp_decode *d = &m->v;
@@ -770,7 +781,8 @@ static void emit_video(mp_media_t *m, uint64_t due, uint64_t now)
 	m->have_cur = true;
 	m->shown = false;
 
-	if (!m->v_cb || due + LATE_DROP_NS < now)
+	/* smoothed slow motion is handed out by emit_blend instead */
+	if (!m->v_cb || due + LATE_DROP_NS < now || blending(m))
 		return;
 
 	struct obs_source_frame *frame = convert_video(m, d->frame);
@@ -779,6 +791,125 @@ static void emit_video(mp_media_t *m, uint64_t due, uint64_t now)
 
 	frame->timestamp = due;
 	m->v_cb(m->opaque, frame);
+	/* smoothing that starts from here carries on in step with this */
+	m->blend_next = due + obs_get_frame_interval_ns();
+	m->blend_sent = pts;
+	m->blend_mixed = false;
+}
+
+/* Mixes 'a' and 'b', 'w' parts in 256 of it 'b', into m->blend_frame. NULL
+ * for frames that cannot be mixed, which the nearer of the two is shown for
+ * instead. */
+static AVFrame *blend_frames(mp_media_t *m, const AVFrame *a, const AVFrame *b, int w)
+{
+	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(a->format);
+	AVFrame *out = m->blend_frame;
+
+	if (!desc || a->format != b->format || a->width != b->width || a->height != b->height ||
+	    (desc->flags & (AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL |
+			    AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_FLOAT)))
+		return NULL;
+
+	/* whole bytes or whole 16-bit words only, so each can be mixed alone */
+	bool wide = desc->comp[0].depth > 8;
+	for (int c = 0; c < desc->nb_components; c++) {
+		const AVComponentDescriptor *comp = &desc->comp[c];
+		if (wide ? (comp->depth + comp->shift > 16 || (comp->offset | comp->step) & 1)
+			 : (comp->depth != 8 || comp->shift))
+			return NULL;
+	}
+
+	if (!out)
+		out = m->blend_frame = av_frame_alloc();
+	if (!out)
+		return NULL;
+
+	if (out->format != a->format || out->width != a->width || out->height != a->height) {
+		av_frame_unref(out);
+		out->format = a->format;
+		out->width = a->width;
+		out->height = a->height;
+		if (av_frame_get_buffer(out, 0) < 0)
+			return NULL;
+	}
+	av_frame_copy_props(out, a);
+
+	for (int p = 0; p < 4 && a->data[p]; p++) {
+		int bytes = av_image_get_linesize(a->format, a->width, p);
+		int rows = p == 1 || p == 2 ? AV_CEIL_RSHIFT(a->height, desc->log2_chroma_h) : a->height;
+
+		for (int y = 0; y < rows; y++) {
+			const uint8_t *pa = a->data[p] + (ptrdiff_t)y * a->linesize[p];
+			const uint8_t *pb = b->data[p] + (ptrdiff_t)y * b->linesize[p];
+			uint8_t *po = out->data[p] + (ptrdiff_t)y * out->linesize[p];
+
+			if (wide) {
+				for (int x = 0; x < bytes / 2; x++) {
+					uint16_t va, vb;
+					memcpy(&va, pa + x * 2, 2);
+					memcpy(&vb, pb + x * 2, 2);
+					va = (uint16_t)((va * (256 - w) + vb * w + 128) >> 8);
+					memcpy(po + x * 2, &va, 2);
+				}
+			} else {
+				for (int x = 0; x < bytes; x++)
+					po[x] = (uint8_t)((pa[x] * (256 - w) + pb[x] * w + 128) >> 8);
+			}
+		}
+	}
+
+	return out;
+}
+
+/* a mix closer than this to one of its two frames is that frame, in 256ths */
+#define BLEND_SNAP 16
+
+/* Hands out the picture for the system time 'tick': the frame on screen, the
+ * one the decoder is holding, or the two mixed by how far between them the
+ * clock is. */
+static void emit_blend(mp_media_t *m, uint64_t tick)
+{
+	struct mp_decode *d = &m->v;
+	int64_t a_pts = 0;
+	AVFrame *a = m->have_cur ? hist_find(m, m->cur_pts, 0, &a_pts) : NULL;
+	AVFrame *f = a;
+	int64_t pts = a_pts;
+	bool mixed = false;
+
+	if (!a)
+		return;
+
+	/* a frame further on than the next one is the other side of a loop or
+	 * a gap, and nothing to mix with */
+	int64_t span = in_clip(m, d) ? d->frame_pts - a_pts : 0;
+	if (span > 0 && span <= frame_interval(m) * 3) {
+		int w = (int)((clock_media_at(m, tick) - a_pts) * 256 / span);
+
+		if (w > 256 - BLEND_SNAP) {
+			f = d->frame;
+			pts = d->frame_pts;
+		} else if (w >= BLEND_SNAP && (f = blend_frames(m, a, d->frame, w)) != NULL) {
+			mixed = true;
+		} else if (w > 128) {
+			f = d->frame;
+			pts = d->frame_pts;
+		} else {
+			f = a;
+		}
+	}
+
+	/* a frame that is already up is not sent again */
+	if (!mixed && m->blend_sent == pts)
+		return;
+
+	struct obs_source_frame *frame = convert_video(m, f);
+	if (!frame)
+		return;
+
+	frame->timestamp = tick;
+	m->v_cb(m->opaque, frame);
+	m->blend_sent = mixed ? INT64_MIN : pts;
+	m->blend_mixed = mixed;
 }
 
 static void emit_stretched(void *param, AVFrame *f, uint64_t timestamp)
@@ -880,6 +1011,8 @@ static void start_playing(mp_media_t *m)
 {
 	m->state = MP_STATE_PLAYING;
 	m->need_anchor = true;
+	m->blend_sent = INT64_MIN;
+	m->blend_mixed = false;
 }
 
 /* the clip has run out: around again, or finished */
@@ -948,6 +1081,23 @@ static uint64_t play_due(mp_media_t *m)
 		if (due > now + MAX_TS_VAR || due + MAX_TS_VAR < now) {
 			clock_anchor(m, now, d->frame_pts);
 			due = now;
+		}
+
+		/* a smoothed picture that comes before the next frame does */
+		if (blending(m)) {
+			uint64_t interval = obs_get_frame_interval_ns();
+
+			if (m->blend_next + interval < now || m->blend_next > now + interval * 2)
+				m->blend_next = now;
+
+			if (m->blend_next < due) {
+				if (m->blend_next > now + DUE_SLACK_NS)
+					return m->blend_next - now;
+
+				emit_blend(m, m->blend_next);
+				m->blend_next += interval;
+				continue;
+			}
 		}
 
 		if (due > now + DUE_SLACK_NS)
@@ -1137,6 +1287,7 @@ static void do_load(mp_media_t *m, struct mp_load *load)
 	m->force_range = load->force_range;
 	os_atomic_set_bool(&m->is_linear_alpha, load->is_linear_alpha);
 	m->preserve_pitch = load->preserve_pitch;
+	m->blend = load->blend;
 	m->speed = load->is_local_file && load->speed >= MP_SPEED_MIN && load->speed <= MP_SPEED_MAX ? load->speed
 												     : 100;
 	m->state = MP_STATE_OPENING;
@@ -1217,6 +1368,9 @@ static void do_pause(mp_media_t *m, bool pause)
 	if (pause) {
 		switch (m->state) {
 		case MP_STATE_PLAYING:
+			/* a pause holds a frame of the file, not a mix of two */
+			if (m->blend_mixed)
+				show_still(m);
 			m->state = MP_STATE_PAUSED;
 			break;
 		case MP_STATE_STOPPED:
@@ -1394,7 +1548,7 @@ static bool next_command(mp_media_t *m, struct mp_cmd *out)
 					cmd.value += later->value;
 					da_erase(m->cmds, i);
 				} else if (later->type == MP_CMD_SPEED || later->type == MP_CMD_LOOPING ||
-					   later->type == MP_CMD_PITCH ||
+					   later->type == MP_CMD_PITCH || later->type == MP_CMD_BLEND ||
 					   (later->type == MP_CMD_PAUSE && later->value)) {
 					i++;
 				} else {
@@ -1504,6 +1658,9 @@ static bool run_commands(mp_media_t *m)
 			break;
 		case MP_CMD_PITCH:
 			m->preserve_pitch = cmd.value != 0;
+			break;
+		case MP_CMD_BLEND:
+			m->blend = cmd.value != 0;
 			break;
 		}
 
@@ -1638,6 +1795,7 @@ void media_playback_destroy(media_playback_t *mp)
 
 	close_input(mp);
 	mp_stretch_free(&mp->stretch);
+	av_frame_free(&mp->blend_frame);
 	free_load(mp->cur);
 	mp_decode_free(&mp->v);
 	mp_decode_free(&mp->a);
@@ -1672,6 +1830,7 @@ uint64_t media_playback_load(media_playback_t *mp, const struct mp_load_info *in
 	load->force_range = info->force_range;
 	load->is_linear_alpha = info->is_linear_alpha;
 	load->preserve_pitch = info->preserve_pitch;
+	load->blend = info->blend;
 	load->in_ms = info->in_ms > 0 ? info->in_ms : 0;
 	load->out_ms = info->out_ms > 0 ? info->out_ms : 0;
 	load->tail_ms = info->tail_ms > 0 ? info->tail_ms : 0;
@@ -1738,6 +1897,12 @@ void media_playback_set_preserve_pitch(media_playback_t *mp, bool preserve_pitch
 {
 	if (mp)
 		post(mp, MP_CMD_PITCH, preserve_pitch, NULL);
+}
+
+void media_playback_set_blend(media_playback_t *mp, bool blend)
+{
+	if (mp)
+		post(mp, MP_CMD_BLEND, blend, NULL);
 }
 
 void media_playback_set_is_linear_alpha(media_playback_t *mp, bool is_linear_alpha)

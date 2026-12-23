@@ -95,6 +95,7 @@ struct warp_source {
 	bool is_linear_alpha;
 	/* sound played at another speed keeps its pitch */
 	bool preserve_pitch;
+	bool smooth_slowmo;
 	bool is_clear_on_media_end;
 	bool restart_on_activate;
 	bool close_when_inactive;
@@ -330,6 +331,9 @@ static obs_properties_t *warp_source_getproperties(void *data)
 	prop = obs_properties_add_bool(props, "preserve_pitch", obs_module_text("Warp.Media.PreservePitch"));
 	obs_property_set_long_description(prop, obs_module_text("Warp.Media.PreservePitch.Desc"));
 
+	prop = obs_properties_add_bool(props, "smooth_slowmo", obs_module_text("Warp.Media.SmoothSlowMo"));
+	obs_property_set_long_description(prop, obs_module_text("Warp.Media.SmoothSlowMo.Desc"));
+
 	warp_zoom_control_properties(props, false);
 
 	prop = obs_properties_add_list(props, "color_range", obs_module_text("Warp.Video.ColorRange"),
@@ -360,6 +364,7 @@ static void dump_source_info(struct warp_source *s, const struct warp_source_con
 		"\tclip:                    %lld..%lld ms, last %lld ms\n"
 		"\tspeed:                   %d\n"
 		"\tpreserve_pitch:          %s\n"
+		"\tsmooth_slowmo:           %s\n"
 		"\tis_looping:              %s\n"
 		"\tis_linear_alpha:         %s\n"
 		"\tis_hw_decoding:          %s\n"
@@ -369,10 +374,10 @@ static void dump_source_info(struct warp_source *s, const struct warp_source_con
 		"\tffmpeg_options:          %s",
 		cfg->input ? cfg->input : "(null)", cfg->input_format ? cfg->input_format : "(null)",
 		(long long)cfg->in_ms, (long long)cfg->out_ms, (long long)cfg->tail_ms, get_speed(s),
-		s->preserve_pitch ? "yes" : "no", s->is_looping ? "yes" : "no", s->is_linear_alpha ? "yes" : "no",
-		cfg->is_hw_decoding ? "yes" : "no", s->is_clear_on_media_end ? "yes" : "no",
-		s->restart_on_activate ? "yes" : "no", s->close_when_inactive ? "yes" : "no",
-		cfg->ffmpeg_options ? cfg->ffmpeg_options : "");
+		s->preserve_pitch ? "yes" : "no", s->smooth_slowmo ? "yes" : "no", s->is_looping ? "yes" : "no",
+		s->is_linear_alpha ? "yes" : "no", cfg->is_hw_decoding ? "yes" : "no",
+		s->is_clear_on_media_end ? "yes" : "no", s->restart_on_activate ? "yes" : "no",
+		s->close_when_inactive ? "yes" : "no", cfg->ffmpeg_options ? cfg->ffmpeg_options : "");
 }
 
 /* Drops the picture the source is holding. Every place that clears the source
@@ -537,6 +542,7 @@ static uint64_t warp_source_load(struct warp_source *s, enum mp_start start)
 			.force_range = s->cfg.range,
 			.is_linear_alpha = s->is_linear_alpha,
 			.preserve_pitch = s->preserve_pitch,
+			.blend = s->smooth_slowmo,
 			.in_ms = s->cfg.in_ms,
 			.out_ms = s->cfg.out_ms,
 			.tail_ms = s->cfg.tail_ms,
@@ -829,6 +835,7 @@ static void warp_source_update(void *data, obs_data_t *settings)
 	s->is_looping = cfg.is_local_file && obs_data_get_bool(settings, "looping");
 	s->is_linear_alpha = obs_data_get_bool(settings, "linear_alpha");
 	s->preserve_pitch = obs_data_get_bool(settings, "preserve_pitch");
+	s->smooth_slowmo = obs_data_get_bool(settings, "smooth_slowmo");
 	s->is_clear_on_media_end = obs_data_get_bool(settings, "clear_on_media_end");
 	s->close_when_inactive = obs_data_get_bool(settings, "close_when_inactive");
 	s->restart_on_activate = astrcmpi_n(cfg.input ? cfg.input : "", RIST_PROTO, sizeof(RIST_PROTO) - 1) != 0 &&
@@ -861,6 +868,7 @@ static void warp_source_update(void *data, obs_data_t *settings)
 	media_playback_set_looping(s->media, s->is_looping);
 	media_playback_set_is_linear_alpha(s->media, s->is_linear_alpha);
 	media_playback_set_preserve_pitch(s->media, s->preserve_pitch);
+	media_playback_set_blend(s->media, s->smooth_slowmo);
 	media_playback_set_speed(s->media, speed);
 
 	if (reload) {
@@ -1201,6 +1209,23 @@ static void set_preserve_pitch_proc(void *data, calldata_t *cd)
 	obs_data_release(settings);
 }
 
+/* whether slow motion is smoothed; applies and is saved the same way */
+static void set_smooth_slowmo_proc(void *data, calldata_t *cd)
+{
+	struct warp_source *s = data;
+	bool smooth;
+
+	if (!calldata_get_bool(cd, "smooth", &smooth))
+		return;
+
+	s->smooth_slowmo = smooth;
+	media_playback_set_blend(s->media, smooth);
+
+	obs_data_t *settings = obs_source_get_settings(s->source);
+	obs_data_set_bool(settings, "smooth_slowmo", smooth);
+	obs_data_release(settings);
+}
+
 static void get_speed_proc(void *data, calldata_t *cd)
 {
 	struct warp_source *s = data;
@@ -1487,6 +1512,7 @@ static void *warp_source_create(obs_data_t *settings, obs_source_t *source)
 	proc_handler_add(ph, "void warp_adjust_speed(int delta)", adjust_speed_proc, s);
 	proc_handler_add(ph, "void warp_get_speed(out int speed)", get_speed_proc, s);
 	proc_handler_add(ph, "void warp_set_preserve_pitch(bool preserve)", set_preserve_pitch_proc, s);
+	proc_handler_add(ph, "void warp_set_smooth_slowmo(bool smooth)", set_smooth_slowmo_proc, s);
 	proc_handler_add(ph, "void warp_step_frames(int frames)", step_frames_proc, s);
 	proc_handler_add(ph,
 			 "void " WARP_MEDIA_LOAD_PROC
